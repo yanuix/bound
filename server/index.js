@@ -11,33 +11,21 @@ const PORT = process.env.PORT || 3001;
 const app = express();
 
 const allowedOrigins = [
-  'https://theboundgame.vercel.app',
   'https://boundweb.vercel.app',
+  'https://theboundgame.vercel.app',
   'http://localhost:5173',
   'http://localhost:3001'
 ];
 
 function isAllowedOrigin(origin) {
   if (!origin) return true;
-
   if (allowedOrigins.includes(origin)) return true;
 
   try {
     const url = new URL(origin);
 
-    // Allows your Vercel production + preview deployments.
-    if (
-      url.protocol === 'https:' &&
-      url.hostname.endsWith('.vercel.app') &&
-      (
-        url.hostname.startsWith('boundweb') ||
-        url.hostname.includes('yanuix-projects')
-      )
-    ) {
-      return true;
-    }
-
-    return false;
+    // Allows Vercel preview deployments for this project.
+    return url.protocol === 'https:' && url.hostname.endsWith('.vercel.app');
   } catch {
     return false;
   }
@@ -46,7 +34,7 @@ function isAllowedOrigin(origin) {
 app.use((req, res, next) => {
   const origin = req.headers.origin;
 
-  if (isAllowedOrigin(origin) && origin) {
+  if (origin && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -67,10 +55,7 @@ const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
     origin: (origin, callback) => {
-      if (isAllowedOrigin(origin)) {
-        return callback(null, true);
-      }
-
+      if (isAllowedOrigin(origin)) return callback(null, true);
       return callback(new Error(`Origin not allowed by CORS: ${origin}`), false);
     },
     methods: ['GET', 'POST'],
@@ -105,16 +90,39 @@ function code() {
   return c;
 }
 
-function rightOf(i) { return (i + 1) % 4; }
+function rightOf(i) { return (i + 1) % 4; } // anti-clockwise direction in this app
 function teamOf(i) { return i % 2; }
 function teamLabel(team) { return team === 0 ? 'Team A' : 'Team B'; }
 function otherTeamOfPlayer(i) { return 1 - teamOf(i); }
 function isJoker(card) { return card.type === 'blackJoker' || card.type === 'redJoker'; }
-function emptySeat() { return { id: null, name: 'Open seat', connected: false, ready: false, hand: [], empty: true }; }
-function isActiveSeat(p) { return Boolean(p && !p.empty && p.id); }
-function occupiedSeatCount(room) { return room.players.filter(isActiveSeat).length; }
-function allActiveSeatsReady(room) { return room.players.length === 4 && room.players.every(p => isActiveSeat(p) && p.connected && p.ready); }
-function seatName(room, idx) { return isActiveSeat(room.players[idx]) ? room.players[idx].name : `Seat ${idx + 1}`; }
+
+function emptySeat() {
+  return { id: null, name: 'Open seat', connected: false, ready: false, hand: [], empty: true };
+}
+
+// Active means the player is truly present and connected.
+// This prevents stale/disconnected users from counting as active players.
+function isActiveSeat(p) {
+  return Boolean(p && !p.empty && p.id && p.connected);
+}
+
+// Occupied means the seat has a user record, even if disconnected.
+// Use this only when cleaning up stale users.
+function isOccupiedSeat(p) {
+  return Boolean(p && !p.empty && p.id);
+}
+
+function occupiedSeatCount(room) {
+  return room.players.filter(isActiveSeat).length;
+}
+
+function allActiveSeatsReady(room) {
+  return room.players.length === 4 && room.players.every(p => isActiveSeat(p) && p.ready);
+}
+
+function seatName(room, idx) {
+  return isActiveSeat(room.players[idx]) ? room.players[idx].name : `Seat ${idx + 1}`;
+}
 
 function sanitizeName(name, fallback = 'Player') {
   const clean = String(name || '').replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH);
@@ -123,6 +131,91 @@ function sanitizeName(name, fallback = 'Player') {
 
 function normalizeRoomCode(roomCode) {
   return String(roomCode || '').trim().toUpperCase();
+}
+
+function normalizeNameKey(name) {
+  return String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function cleanupSpectators(room) {
+  const seenNames = new Set();
+
+  room.spectators = (room.spectators || []).filter(s => {
+    if (!s || !s.id || !s.connected) return false;
+
+    const key = normalizeNameKey(s.name);
+    if (!key) return false;
+
+    if (seenNames.has(key)) return false;
+    seenNames.add(key);
+
+    return true;
+  });
+}
+
+function removeSpectatorIdentity(room, socketId, name = '') {
+  const nameKey = normalizeNameKey(name);
+
+  room.spectators = (room.spectators || []).filter(s => {
+    if (!s) return false;
+    if (s.id === socketId) return false;
+    if (nameKey && normalizeNameKey(s.name) === nameKey) return false;
+    return true;
+  });
+}
+
+function reassignHostIfNeeded(room, oldHostId) {
+  if (room.hostId !== oldHostId) return;
+
+  const nextPlayer = room.players.find(isActiveSeat);
+  if (nextPlayer) {
+    room.hostId = nextPlayer.id;
+    return;
+  }
+
+  const nextSpectator = (room.spectators || []).find(s => s.connected && s.id);
+  room.hostId = nextSpectator ? nextSpectator.id : null;
+}
+
+function removeSocketFromRoom(room, socketId, reason = 'disconnected') {
+  let changed = false;
+  let messageSet = false;
+
+  const playerIdx = room.players.findIndex(p => isOccupiedSeat(p) && p.id === socketId);
+
+  if (playerIdx !== -1) {
+    const playerName = room.players[playerIdx].name;
+
+    room.players[playerIdx] = emptySeat();
+    changed = true;
+
+    if (room.phase !== 'lobby') {
+      clearRoundStateToLobby(
+        room,
+        `${playerName} ${reason}. The current round was cancelled and the room returned to the lobby.`
+      );
+      messageSet = true;
+    } else {
+      room.message = `${playerName} ${reason}. Seat ${playerIdx + 1} is now open.`;
+      messageSet = true;
+    }
+  }
+
+  const beforeSpectators = (room.spectators || []).length;
+  room.spectators = (room.spectators || []).filter(s => s.id !== socketId);
+
+  if (room.spectators.length !== beforeSpectators) {
+    changed = true;
+
+    if (!messageSet) {
+      room.message = 'A spectator left the room.';
+    }
+  }
+
+  cleanupSpectators(room);
+  reassignHostIfNeeded(room, socketId);
+
+  return changed;
 }
 
 function createDeck() {
@@ -165,11 +258,13 @@ function roomPublic(room, socketId = null) {
     };
   });
 
-  const spectators = (room.spectators || []).map(s => ({
-    id: meIsHost ? s.id : null,
-    name: s.name,
-    connected: s.connected
-  }));
+  const spectators = (room.spectators || [])
+    .filter(s => s.connected && s.id)
+    .map(s => ({
+      id: meIsHost ? s.id : null,
+      name: s.name,
+      connected: s.connected
+    }));
 
   return {
     code: room.code,
@@ -179,6 +274,7 @@ function roomPublic(room, socketId = null) {
     players,
     spectators,
     meSeat: meSeat >= 0 ? meSeat : null,
+    // Spectator security: only an active player receives their own hidden hand.
     hand: meSeat >= 0 ? room.players[meSeat].hand : [],
     phase: room.phase,
     message: room.message,
@@ -210,6 +306,7 @@ function roomPublic(room, socketId = null) {
     roundBid: room.roundBid,
     nextDealer: room.nextDealer,
     roundNumber: room.roundNumber,
+    // Chat is spectator-only. Active players receive no chat payload.
     chat: spectator ? (room.chat || []) : [],
     noCardHistory: true,
     timer: room.timer ? { deadline: room.timer.deadline, duration: room.timer.duration, key: room.timer.key } : null
@@ -220,26 +317,18 @@ function emitRoom(room) {
   ensureRoomTimer(room);
 
   for (const p of room.players) {
-    if (isActiveSeat(p) && p.id) {
-      io.to(p.id).emit('state', roomPublic(room, p.id));
-    }
+    if (isActiveSeat(p) && p.id) io.to(p.id).emit('state', roomPublic(room, p.id));
   }
 
+  cleanupSpectators(room);
+
   for (const spectator of room.spectators || []) {
-    if (spectator.id) {
-      io.to(spectator.id).emit('state', roomPublic(room, spectator.id));
-    }
+    if (spectator.id && spectator.connected) io.to(spectator.id).emit('state', roomPublic(room, spectator.id));
   }
 }
 
 function clearRoundStateToLobby(room, message) {
-  room.players.forEach(p => {
-    if (isActiveSeat(p)) {
-      p.hand = [];
-      p.ready = false;
-    }
-  });
-
+  room.players.forEach(p => { if (isActiveSeat(p)) { p.hand = []; p.ready = false; } });
   room.phase = 'lobby';
   room.dealer = null;
   room.cutter = null;
@@ -320,12 +409,8 @@ function makeRoom(hostId, name) {
 
 function resetForNewRound(room, dealer = null) {
   clearRoomTimer(room);
-
   room.roundNumber += 1;
-  room.players.forEach(p => {
-    if (isActiveSeat(p)) p.hand = [];
-  });
-
+  room.players.forEach(p => { if (isActiveSeat(p)) p.hand = []; });
   room.phase = 'cut';
   room.dealer = dealer ?? Math.floor(Math.random() * 4);
   room.cutter = rightOf(room.dealer);
@@ -361,14 +446,13 @@ function resetForNewRound(room, dealer = null) {
 }
 
 function deal(room) {
+  // 3-3-3 deal pattern, moving anti-clockwise from the player right of the dealer.
   let deckIndex = 0;
 
   for (let batch = 0; batch < 3; batch++) {
     for (let offset = 1; offset <= 4; offset++) {
       const playerIdx = (room.dealer + offset) % 4;
-      if (isActiveSeat(room.players[playerIdx])) {
-        room.players[playerIdx].hand.push(...room.deck.slice(deckIndex, deckIndex + 3));
-      }
+      if (isActiveSeat(room.players[playerIdx])) room.players[playerIdx].hand.push(...room.deck.slice(deckIndex, deckIndex + 3));
       deckIndex += 3;
     }
   }
@@ -396,7 +480,10 @@ function skipCount(room) {
 
 function getMinimumBid(room, playerIdx) {
   if (room.currentBid !== null && room.currentBid !== 'BOUND') return room.currentBid + 1;
+
+  // The 5-bid is only available when the previous 3 players skipped and this player is the last unskipped player.
   if (room.currentBid === null && skipCount(room) === 3 && !room.skipped[playerIdx]) return 5;
+
   return 6;
 }
 
@@ -423,11 +510,7 @@ function allSkippedNoBid(room) {
 
 function redealAfterAllSkipped(room) {
   clearRoomTimer(room);
-
-  room.players.forEach(p => {
-    if (isActiveSeat(p)) p.hand = [];
-  });
-
+  room.players.forEach(p => { if (isActiveSeat(p)) p.hand = []; });
   room.currentBid = null;
   room.currentBidder = null;
   room.biddingTurn = room.bidStarter;
@@ -472,6 +555,7 @@ function cardPower(card, trump, leadSuit) {
   if (card.type === 'blackJoker') return 400;
   if (card.suit === trump) return 300 + rankValue[card.rank];
   if (card.suit === leadSuit) return 100 + rankValue[card.rank];
+
   return rankValue[card.rank];
 }
 
@@ -511,7 +595,14 @@ function finishMatch(room, winnerTeam, message, loserTeam = null, reason = 'boun
   room.gameLoserTeam = loserTeam;
   room.gameOverReason = reason;
   room.endedByBound = reason === 'bound';
+
+  // Bound is an instant match-ending condition. The scoreboard must clearly
+  // show the winning team as having won the match, even if the previous score
+  // was below 54.
   room.scores[winnerTeam] = 54;
+
+  // Clear active round state so no remaining hand/table state can block the
+  // Game Over UI or the Start New Game flow.
   room.trick = [];
   room.trickResolving = false;
   room.trickWinner = null;
@@ -539,6 +630,7 @@ function resetMatchForReplay(room) {
 }
 
 function checkStartOfTrickPenalty(room) {
+  // If a player is forced to start trick 3 while holding the Black Joker, the round ends immediately.
   if (room.phase === 'playing' && room.trickNumber === 3 && room.trick.length === 0) {
     const leader = room.leader;
 
@@ -548,6 +640,7 @@ function checkStartOfTrickPenalty(room) {
     }
   }
 
+  // Red Joker cannot be held into trick 9.
   if (room.phase === 'playing' && room.trickNumber === 9 && room.trick.length === 0) {
     const holder = findHolder(room, 'redJoker');
 
@@ -561,6 +654,7 @@ function checkStartOfTrickPenalty(room) {
 }
 
 function checkEndOfTrickPenalty(room) {
+  // At the end of trick 3, Black Joker must already be gone.
   if (room.phase === 'playing' && room.trickNumber === 3 && !room.blackJokerUsed) {
     const holder = findHolder(room, 'blackJoker');
 
@@ -596,6 +690,7 @@ function validPlay(room, playerIdx, card) {
     return { ok: true, illegalPenalty: true, msg: 'Red Joker was used in the last trick.' };
   }
 
+  // If bid is 8 or 9, the starting player of the first trick must lead a Trump Suit card if they have one.
   const numericBid = Number(room.roundBid);
 
   if (isLead && Number.isInteger(numericBid) && numericBid >= 8 && room.trickNumber === 1) {
@@ -606,6 +701,7 @@ function validPlay(room, playerIdx, card) {
     }
   }
 
+  // Jokers are suit-less and may be played defensively even if the player has the lead suit.
   if (!isLead && card.type === 'normal') {
     const leadSuit = room.trick[0].card.suit;
     const hasLeadSuit = (room.players[playerIdx]?.hand || []).some(c => c.type === 'normal' && c.suit === leadSuit);
@@ -647,7 +743,8 @@ function finishTrick(room) {
 }
 
 function completeResolvedTrick(roomCode) {
-  const room = rooms.get(roomCode);
+  const room = rooms.get(normalizeRoomCode(roomCode));
+
   if (!room || !room.trickResolving) return;
 
   const winner = room.trickWinner;
@@ -712,16 +809,18 @@ function checkSmartEarlyTermination(room) {
   const tricksWonBiddingTeam = room.tricksWon[biddingTeam];
   const tricksWonOpposingTeam = room.tricksWon[opposingTeam];
 
+  // Condition A: the bidding team reached the target.
+  // The round ends immediately and the score is capped at the declared bid.
   if (tricksWonBiddingTeam >= targetTricks) {
     applySuccessfulBid(room, targetTricks, biddingTeam);
     return true;
   }
 
   const maxPossibleRemainingTricks = totalTricksPerRound - tricksWonBiddingTeam - tricksWonOpposingTeam;
-  const targetImpossible =
-    (tricksWonBiddingTeam + maxPossibleRemainingTricks) < targetTricks ||
-    tricksWonOpposingTeam > (totalTricksPerRound - targetTricks);
+  const targetImpossible = (tricksWonBiddingTeam + maxPossibleRemainingTricks) < targetTricks
+    || tricksWonOpposingTeam > (totalTricksPerRound - targetTricks);
 
+  // Condition B: the defenders have locked the bidding team out mathematically.
   if (targetImpossible) {
     applyFailedBid(room, targetTricks, biddingTeam, opposingTeam, true);
     return true;
@@ -788,6 +887,7 @@ function getTimerKey(room) {
   if (room.phase === 'chooseTrump' && room.bidWinner !== null) return `chooseTrump:${room.bidWinner}:${room.roundBid}`;
   if (room.phase === 'playing' && room.trickResolving) return null;
   if (room.phase === 'playing' && room.turn !== null) return `playing:${room.turn}:${room.trickNumber}:${room.trick.length}`;
+
   return null;
 }
 
@@ -817,7 +917,8 @@ function ensureRoomTimer(room) {
 }
 
 function handleTimerExpired(roomCode, key) {
-  const room = rooms.get(roomCode);
+  const room = rooms.get(normalizeRoomCode(roomCode));
+
   if (!room || room.timer?.key !== key || getTimerKey(room) !== key) return;
 
   clearRoomTimer(room);
@@ -875,11 +976,13 @@ function applyTrumpChoice(room, idx, suit, automatic = false) {
 
   room.message = `${autoText} ${room.bound ? 'Bound is active. ' : ''}${room.players[room.leader].name} starts.`;
   checkStartOfTrickPenalty(room);
+
   return true;
 }
 
 function chooseAutoCard(room, idx) {
   const hand = room.players[idx]?.hand || [];
+
   const sorted = [...hand].sort((a, b) => {
     const aJoker = isJoker(a);
     const bJoker = isJoker(b);
@@ -938,11 +1041,6 @@ function playCardFromHand(room, idx, cardId, automatic = false) {
 }
 
 io.on('connection', socket => {
-  console.log('Socket connected:', {
-    socketId: socket.id,
-    origin: socket.handshake.headers.origin
-  });
-
   socket.on('createRoom', ({ name }) => {
     const room = makeRoom(socket.id, sanitizeName(name, 'Host'));
     socket.join(room.code);
@@ -952,9 +1050,13 @@ io.on('connection', socket => {
 
   socket.on('joinRoom', ({ code: roomCode, name, mode = 'player' }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return socket.emit('errorMessage', 'Room not found.');
 
     const displayName = sanitizeName(name, mode === 'spectator' ? 'Spectator' : `Player ${occupiedSeatCount(room) + 1}`);
+
+    cleanupSpectators(room);
+    removeSpectatorIdentity(room, socket.id, displayName);
     socket.join(room.code);
 
     if (mode === 'spectator') {
@@ -968,6 +1070,7 @@ io.on('connection', socket => {
     const openIdx = room.players.findIndex(p => !isActiveSeat(p));
 
     if (openIdx === -1) {
+      removeSpectatorIdentity(room, socket.id, displayName);
       room.spectators.push({ id: socket.id, name: displayName, connected: true });
       socket.emit('joined', { code: room.code });
       room.message = `${displayName} joined as a spectator because all active seats are full.`;
@@ -989,9 +1092,11 @@ io.on('connection', socket => {
 
   socket.on('toggleReady', ({ code: roomCode }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || room.phase !== 'lobby') return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (idx === -1) return;
 
     room.players[idx].ready = !room.players[idx].ready;
@@ -1003,6 +1108,7 @@ io.on('connection', socket => {
 
   socket.on('startRound', ({ code: roomCode }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || socket.id !== room.hostId) return;
     if (occupiedSeatCount(room) !== 4) return socket.emit('errorMessage', 'Need exactly 4 active players.');
     if (!allActiveSeatsReady(room)) return socket.emit('errorMessage', 'All 4 active players must ready up before the game starts.');
@@ -1013,23 +1119,26 @@ io.on('connection', socket => {
 
   socket.on('cutDeck', ({ code: roomCode, cutAt }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (room.phase !== 'cut' || idx !== room.cutter) return;
 
     const safeCut = Number.isInteger(cutAt) && cutAt > 0 && cutAt < 36 ? cutAt : Math.floor(Math.random() * 35) + 1;
     room.deck = [...room.deck.slice(safeCut), ...room.deck.slice(0, safeCut)];
-
     deal(room);
     emitRoom(room);
   });
 
   socket.on('bid', ({ code: roomCode, value }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (room.phase !== 'bidding' || idx !== room.biddingTurn) return;
 
     const minBid = getMinimumBid(room, idx);
@@ -1062,9 +1171,11 @@ io.on('connection', socket => {
 
   socket.on('skipBid', ({ code: roomCode }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (room.phase !== 'bidding' || idx !== room.biddingTurn) return;
 
     room.skipped[idx] = true;
@@ -1081,9 +1192,11 @@ io.on('connection', socket => {
 
   socket.on('chooseTrump', ({ code: roomCode, suit }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (room.phase !== 'chooseTrump' || idx !== room.bidWinner || !suits.includes(suit)) return;
 
     applyTrumpChoice(room, idx, suit, false);
@@ -1092,6 +1205,7 @@ io.on('connection', socket => {
 
   socket.on('playCard', ({ code: roomCode, cardId }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
@@ -1104,9 +1218,11 @@ io.on('connection', socket => {
 
   socket.on('callBoundDuringPlay', ({ code: roomCode }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (room.phase !== 'playing' || idx !== room.bidWinner || room.bound || room.roundBid === 'BOUND') return;
 
     if (room.trickNumber > 7) return socket.emit('errorMessage', 'Bound can only be called before or during trick 7.');
@@ -1125,9 +1241,11 @@ io.on('connection', socket => {
 
   socket.on('sendChat', ({ code: roomCode, text }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room) return;
 
     const cleanText = String(text || '').trim().slice(0, 300);
+
     if (!cleanText) return;
 
     const spectator = (room.spectators || []).find(s => s.id === socket.id);
@@ -1142,6 +1260,7 @@ io.on('connection', socket => {
 
   socket.on('kickUser', ({ code: roomCode, targetId }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || socket.id !== room.hostId || targetId === room.hostId) return;
 
     const activeIdx = room.players.findIndex(p => isActiveSeat(p) && p.id === targetId);
@@ -1168,6 +1287,7 @@ io.on('connection', socket => {
     io.to(targetId).emit('kicked', 'You were removed from the room by the host.');
 
     const targetSocket = io.sockets.sockets.get(targetId);
+
     if (targetSocket) targetSocket.leave(room.code);
 
     emitRoom(room);
@@ -1175,9 +1295,11 @@ io.on('connection', socket => {
 
   socket.on('moveToSpectator', ({ code: roomCode, targetId }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || socket.id !== room.hostId) return;
 
     const activeIdx = room.players.findIndex(p => isActiveSeat(p) && p.id === targetId);
+
     if (activeIdx === -1) return;
 
     const player = room.players[activeIdx];
@@ -1195,9 +1317,11 @@ io.on('connection', socket => {
 
   socket.on('leaveSeat', ({ code: roomCode }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || room.phase !== 'lobby') return;
 
     const idx = room.players.findIndex(p => isActiveSeat(p) && p.id === socket.id);
+
     if (idx === -1) return;
 
     const player = room.players[idx];
@@ -1209,9 +1333,11 @@ io.on('connection', socket => {
 
   socket.on('joinSeat', ({ code: roomCode, seat }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || room.phase !== 'lobby') return;
 
     const targetSeat = Number(seat);
+
     if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) return;
     if (isActiveSeat(room.players[targetSeat])) return socket.emit('errorMessage', 'That seat is already taken.');
 
@@ -1239,12 +1365,15 @@ io.on('connection', socket => {
 
   socket.on('movePlayerToSeat', ({ code: roomCode, targetId, seat }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || socket.id !== room.hostId || room.phase !== 'lobby') return;
 
     const targetSeat = Number(seat);
+
     if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) return;
 
     const fromSeat = room.players.findIndex(p => isActiveSeat(p) && p.id === targetId);
+
     if (fromSeat === -1 || fromSeat === targetSeat) return;
 
     const moving = room.players[fromSeat];
@@ -1270,6 +1399,7 @@ io.on('connection', socket => {
 
   socket.on('nextRound', ({ code: roomCode }) => {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || room.phase !== 'roundover') return;
 
     const dealer = room.nextDealer ?? rightOf(room.bidWinner ?? 0);
@@ -1279,6 +1409,7 @@ io.on('connection', socket => {
 
   function handleStartNewGame(roomCode) {
     const room = rooms.get(normalizeRoomCode(roomCode));
+
     if (!room || room.phase !== 'gameover' || socket.id !== room.hostId) return;
     if (occupiedSeatCount(room) !== 4) return socket.emit('errorMessage', 'Need exactly 4 active players to start a new game.');
 
@@ -1289,6 +1420,19 @@ io.on('connection', socket => {
   socket.on('playAgain', ({ code: roomCode }) => handleStartNewGame(roomCode));
   socket.on('startNewGame', ({ code: roomCode }) => handleStartNewGame(roomCode));
 
+  socket.on('leaveRoom', ({ code: roomCode }) => {
+    const room = rooms.get(normalizeRoomCode(roomCode));
+
+    if (!room) return;
+
+    const changed = removeSocketFromRoom(room, socket.id, 'left');
+    socket.leave(room.code);
+
+    if (changed) {
+      emitRoom(room);
+    }
+  });
+
   socket.on('disconnect', reason => {
     console.log('Socket disconnected:', {
       socketId: socket.id,
@@ -1296,17 +1440,11 @@ io.on('connection', socket => {
     });
 
     for (const room of rooms.values()) {
-      const p = room.players.find(player => isActiveSeat(player) && player.id === socket.id);
-      const s = (room.spectators || []).find(spectator => spectator.id === socket.id);
+      const changed = removeSocketFromRoom(room, socket.id, 'disconnected');
 
-      if (p) {
-        p.connected = false;
-        p.ready = false;
+      if (changed) {
+        emitRoom(room);
       }
-
-      if (s) s.connected = false;
-
-      if (p || s) emitRoom(room);
     }
   });
 });
