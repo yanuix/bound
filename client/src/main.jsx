@@ -243,6 +243,22 @@ function Game({ state, error }) {
   const canCallBound = !isSpectator && state.phase === 'playing' && state.bidWinner === state.meSeat && !state.bound && state.roundBid !== 'BOUND' && state.trickNumber <= 7;
   const sortedHand = useMemo(() => sortHand(state.hand || []), [state.hand]);
 
+  React.useEffect(() => {
+    const handleLeave = () => {
+      if (state?.code && socket.connected) {
+        socket.emit('leaveRoom', { code: state.code });
+      }
+    };
+
+    window.addEventListener('beforeunload', handleLeave);
+    window.addEventListener('pagehide', handleLeave);
+
+    return () => {
+      window.removeEventListener('beforeunload', handleLeave);
+      window.removeEventListener('pagehide', handleLeave);
+    };
+  }, [state?.code]);
+
   return (
     <main className="app">
       <header className="topbar cardPanel">
